@@ -1,0 +1,18 @@
+# Local IDE settings
+.idea/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Python package build output
+build/
+dist/
+*.egg-info/
