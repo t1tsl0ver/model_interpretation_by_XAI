@@ -1,6 +1,6 @@
 """Договоры между этапами. Смысл полей ядра уточняется по примеру автора."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Mapping, Protocol, Sequence
 
 
@@ -9,10 +9,7 @@ InputCase = Mapping[str, object]
 
 @dataclass(frozen=True)
 class CoreResult:
-    # Ключи и единицы измерения определит фактический контракт ядра.
     outputs: Mapping[str, object]
-    # Заполняется лишь если ядро действительно возвращает промежуточные сведения.
-    details: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
