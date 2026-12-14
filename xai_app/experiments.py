@@ -1,0 +1,109 @@
+"""Вычисления эксперимента на публичном интерфейсе ядра."""
+
+from dataclasses import dataclass
+from itertools import pairwise, permutations
+from math import fsum
+
+from .iol import AL, GROUPS, powers
+
+
+@dataclass
+class Profile:
+    points: dict
+    boundaries: dict
+    rejected: dict
+
+
+def profile(eye, lenses, predict, repeat):
+    """Поиск по сетке в сотых долях мм, без предположения о монотонности."""
+    origin = round(100 * eye[AL])
+    points, rejected = {}, {}
+
+    def sample(x):
+        if x not in points and x not in rejected:
+            try:
+                points[x] = predict({**eye, AL: x / 100})
+            except Exception as exc:
+                rejected[x] = f"{type(exc).__name__} {exc}"
+
+    def nearest(grid, lens):
+        for a, b in pairwise(grid):
+            if a not in points or b not in points:
+                continue
+            if powers(points[a], lens)[2] != powers(points[b], lens)[2]:
+                return a, b
+        return None
+
+    edges = {}
+    checked = set()
+    for sign in (-1, 1):
+        coarse = range(origin, origin + 51 * sign, 5 * sign)
+        for x in coarse:
+            sample(x)
+        for lens in lenses:
+            bracket = nearest(coarse, lens)
+            edge = None
+            if bracket:
+                fine = range(bracket[0], bracket[1] + sign, sign)
+                for x in fine:
+                    sample(x)
+                edge = nearest(fine, lens)
+                for x in edge or ():
+                    if x not in checked:
+                        again = repeat({**eye, AL: x / 100})
+                        if again.outputs["by_id"] != points[x].outputs["by_id"]:
+                            raise ValueError(f"Повторный ответ не совпал при AL {x/100}")
+                        checked.add(x)
+            edges[lens, sign] = edge
+    return Profile(points, edges, rejected)
+
+
+def hybrid(a, b, mask):
+    eye = dict(a)
+    for i, fields in enumerate(GROUPS.values()):
+        if mask & (1 << i):
+            eye.update({key: b[key] for key in fields})
+    return eye
+
+
+def combinations(a, b, predict):
+    results = {}
+    for mask in range(1 << len(GROUPS)):
+        try:
+            results[mask] = predict(hybrid(a, b, mask))
+        except Exception as exc:
+            raise ValueError(f"Комбинация {mask:04b} отклонена, разложение отменено. {exc}") from exc
+    return results
+
+
+def shapley(results, lens):
+    """Точное среднее по всем порядкам ввода четырёх групп, отдельно для b, c, f."""
+    n = len(GROUPS)
+    if set(results) != set(range(1 << n)):
+        raise ValueError("Для точного расчёта нужны все комбинации")
+    values = {mask: powers(result, lens) for mask, result in results.items()}
+    terms = [[] for _ in GROUPS]
+    for order in permutations(range(n)):
+        mask = 0
+        for i in order:
+            new = mask | (1 << i)
+            terms[i].append(tuple(y - x for x, y in zip(values[mask], values[new])))
+            mask = new
+    phi = [tuple(fsum(col) / len(rows) for col in zip(*rows)) for rows in terms]
+    delta = tuple(y - x for x, y in zip(values[0], values[(1 << n) - 1]))
+    residual = max(abs(fsum(col) - d) for col, d in zip(zip(*phi), delta))
+    if residual > 1e-9 or any(abs(b + c - f) > 1e-9 for b, c, f in phi):
+        raise ValueError("Нарушена аддитивность вкладов")
+    return phi, delta, residual
+
+
+def largest_step(results, lens):
+    """Максимальное изменение f при добавлении ровно одной группы."""
+    def delta(edge):
+        a, b = edge
+        return powers(results[b], lens)[2] - powers(results[a], lens)[2]
+
+    edges = ((m, m | (1 << i)) for m in results for i in range(len(GROUPS))
+             if not m & (1 << i))
+    edge = max(edges, key=lambda pair: abs(delta(pair)))
+    return *edge, delta(edge)
