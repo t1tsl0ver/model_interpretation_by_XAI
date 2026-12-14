@@ -1,6 +1,10 @@
 # Local IDE settings
 .idea/
 
+# Local agent instructions
+AGENTS.md
+/.agents/
+
 # Python bytecode and caches
 __pycache__/
 *.py[cod]
@@ -10,6 +14,9 @@ __pycache__/
 
 # Virtual environments
 .venv/
+.venv-*/
+.python-runtime/
+/reports/
 venv/
 
 # Python package build output
