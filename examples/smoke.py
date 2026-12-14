@@ -1,11 +1,17 @@
 """Искусственный пример связи этапов. Здесь нет медицинской модели или XAI."""
 
 from xai_app import CoreResult, Explanation, ExplanationPipeline, QualityReport
+from .synthetic_case import RAW_FIELD_NAMES, SYNTHETIC_CASE
 
 
 class DemoCore:
     def predict_batch(self, cases):
-        return [CoreResult({"demo_output": float(case["demo_input"]) * 2}) for case in cases]
+        results = []
+        for case in cases:
+            if set(case) != RAW_FIELD_NAMES:
+                raise ValueError("набор полей отличается от синтетического примера")
+            results.append(CoreResult({"demo_field_count": len(case)}))
+        return results
 
 
 class DemoExplainer:
@@ -19,8 +25,10 @@ class DemoEvaluator:
 
 
 def main():
-    pipeline = ExplanationPipeline(DemoCore(), DemoExplainer(), DemoEvaluator(), "demo_output")
-    result = pipeline.run({"demo_input": 2.0})
+    pipeline = ExplanationPipeline(
+        DemoCore(), DemoExplainer(), DemoEvaluator(), "demo_field_count"
+    )
+    result = pipeline.run(SYNTHETIC_CASE)
     print("Ответ:", result.core.outputs)
     print("Объяснение:", result.explanation.content)
     print("Проверка по запросу:", pipeline.evaluate(result).notes)
