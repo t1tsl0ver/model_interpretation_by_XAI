@@ -1,13 +1,18 @@
 """Проверки без десериализации ядра и без вызовов настоящего predict."""
 
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from examples.explain import main
 from xai_app.experiments import combinations, profile, shapley
 from xai_app.iol import AL, FIELDS, VERSION, IOLAdapter, Package, powers
 from xai_app.report import EXPECTED_SOURCES, LENSES, Study
+from xai_app.single import EyeCalculation
 from xai_app.trace import Route, STAGES, read_route
 
 
@@ -27,6 +32,103 @@ def fake(eye):
             value = 18 if x > 26 else 21
         rows.append(dict(lens_id=lens, baseline_power_d=b, power_d=value))
     return dict(model_version=VERSION, recommendations=rows[::-1])
+
+
+class SingleTests(unittest.TestCase):
+    def setUp(self):
+        def predict(eye):
+            raw = fake(eye)
+            if self.core.calls % 2:
+                raw["recommendations"].reverse()
+            return raw
+
+        self.core = IOLAdapter(Mock(predict=predict), GRIDS)
+        self.routes = {lens: Mock(spec=Route) for lens in GRIDS}
+        diagnostic = patch("xai_app.single.trace", return_value=(self.routes, []))
+        self.trace = diagnostic.start()
+        self.addCleanup(diagnostic.stop)
+
+    def test_select_twice_on_another_eye(self):
+        eye = {**A, AL: 23.275}
+        case = EyeCalculation(self.core, eye)
+        eye[AL] = 31
+        x = case.explain("IOL0020", ice=False)
+        y = case.explain("IOL0054", ice=False)
+        self.assertEqual(self.core.calls, 1)
+        self.trace.assert_called_once_with(self.core.model, {**A, AL: 23.275}, case.result)
+        self.assertIs(self.trace.call_args.args[2], case.result)
+        self.assertEqual((x.baseline_power_d, x.power_d), (20.5, 18.5))
+        self.assertEqual((y.baseline_power_d, y.power_d), (20.5, 21))
+        for answer in (x, y):
+            self.assertIs(answer.route, self.routes[answer.lens_id])
+            self.assertIsNone(answer.comparison)
+            self.assertIn("без примера сравнения", " ".join(answer.limitations))
+            self.assertFalse(answer.errors)
+
+    def test_exact_origin_and_reordered_results(self):
+        eye = {**A, AL: 23.255}
+        case = EyeCalculation(self.core, eye)
+        x = case.explain("IOL0020")
+        self.assertFalse(x.errors)
+        self.assertEqual(x.ice.points[23.255], (20.5, 0, 20.5))
+        self.assertEqual(x.ice.boundaries[1], (23.255, 23.265))
+        self.assertEqual(x.ice.points[23.265], (20.5, -2, 18.5))
+        calls = self.core.calls
+        y = case.explain("IOL0054")
+        self.assertEqual(self.core.calls, calls)
+        self.assertEqual(y.ice.boundaries, {-1: None, 1: None})
+        self.assertEqual(set(y.ice.points.values()), {(20.5, 0.5, 21)})
+
+    def test_reference_to_eye(self):
+        case = EyeCalculation(self.core, B)
+        x = case.explain("IOL0054", comparison=A, ice=False)
+        self.assertFalse(x.errors)
+        self.assertEqual(x.comparison.difference, (-8.5, 5.5, -3))
+        self.assertEqual(x.comparison.contributions["Осевая длина"], (-8.5, 5.5, -3))
+        self.assertEqual(self.core.calls, 4)  # Различаются только две группы.
+        self.assertIsNone(case.explain("IOL0054", ice=False).comparison)
+
+    def test_invalid_eye_or_lens(self):
+        for eye in ({}, {**A, AL: -2}, {**A, "lens_id": "IOL0054"}):
+            with self.assertRaises(ValueError):
+                EyeCalculation(self.core, eye)
+        self.assertEqual(self.core.calls, 0)
+        case = EyeCalculation(self.core, A)
+        with self.assertRaisesRegex(ValueError, "Неизвестная ИОЛ"):
+            case.explain("missing")
+        self.trace.assert_not_called()
+
+    def test_independent_failures(self):
+        self.trace.side_effect = RuntimeError("trace failed")
+        case = EyeCalculation(self.core, A)
+        x = case.explain("IOL0054", comparison={})
+        self.assertIsNone(x.route)
+        self.assertIn("trace failed", x.errors["Трассировка"])
+        self.assertIn("20 полей", x.errors["Значения Шепли"])
+        self.assertTrue(x.ice.points)
+        self.assertEqual(x.power_d, 21)
+        with patch("xai_app.single.profile", side_effect=ValueError("repeat failed")):
+            y = case.explain("IOL0020", comparison=B)
+        self.assertIn("repeat failed", y.errors["ICE"])
+        self.assertIsNone(y.ice)
+        self.assertIsNotNone(y.comparison)
+        self.assertEqual(y.power_d, 20.5)
+
+    def test_json_cli_partial_result(self):
+        self.trace.side_effect = RuntimeError("unavailable")
+        out = StringIO()
+        with tempfile.TemporaryDirectory() as d, patch.object(Package, "read") as read:
+            path = Path(d) / "eye.json"
+            path.write_text(json.dumps({**A, AL: 23.275}), encoding="utf-8")
+            package = read.return_value
+            package.eyes, package.grids = {"A": A, "B": B}, GRIDS
+            package.connect.return_value = self.core
+            with redirect_stdout(out), redirect_stderr(StringIO()):
+                self.assertEqual(main([str(path), "IOL0020", "--compare", "A"]), 1)
+                self.assertEqual(main(["A", "bad"]), 2)
+            package.connect.assert_called_once()
+        for text in ("IOL0020", "итог 18.5", "unavailable", "ICE", "Значения Шепли"):
+            self.assertIn(text, out.getvalue())
 
 
 class Tests(unittest.TestCase):

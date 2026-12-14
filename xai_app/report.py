@@ -151,7 +151,7 @@ class Study:
                 fx, fy = (powers(data.points[p], lens)[2] for p in edge)
                 label = (f"{side} {x/100:.2f} → {y/100:.2f} мм, {fx:g} → {fy:g} дптр, "
                          "обе точки повторно проверены")
-                self.compare(lens, {**self.a, AL: x/100}, {**self.a, AL: y/100}, label)
+                self.compare(lens, {**self.a, AL: float(x/100)}, {**self.a, AL: float(y/100)}, label)
         self.lines.append("")
         for x, expected in ((2323, 20.5), (2373, 18.5)):
             if x in data.points:

@@ -1,6 +1,7 @@
 """Вычисления эксперимента на публичном интерфейсе ядра."""
 
 from dataclasses import dataclass
+from decimal import Decimal
 from itertools import pairwise, permutations
 from math import fsum
 
@@ -16,13 +17,17 @@ class Profile:
 
 def profile(eye, lenses, predict, repeat):
     """Поиск по сетке в сотых долях мм, без предположения о монотонности."""
-    origin = round(100 * eye[AL])
+    # Шаг задаётся в сотых мм, но само измерение может быть точнее.
+    origin = Decimal(str(eye[AL])) * 100
     points, rejected = {}, {}
+
+    def at(x):
+        return {**eye, AL: float(x / 100)}
 
     def sample(x):
         if x not in points and x not in rejected:
             try:
-                points[x] = predict({**eye, AL: x / 100})
+                points[x] = predict(at(x))
             except Exception as exc:
                 rejected[x] = f"{type(exc).__name__} {exc}"
 
@@ -37,20 +42,21 @@ def profile(eye, lenses, predict, repeat):
     edges = {}
     checked = set()
     for sign in (-1, 1):
-        coarse = range(origin, origin + 51 * sign, 5 * sign)
+        coarse = [origin + sign * i for i in range(0, 51, 5)]
         for x in coarse:
             sample(x)
         for lens in lenses:
             bracket = nearest(coarse, lens)
             edge = None
             if bracket:
-                fine = range(bracket[0], bracket[1] + sign, sign)
+                width = int(abs(bracket[1] - bracket[0]))
+                fine = [bracket[0] + sign * i for i in range(width + 1)]
                 for x in fine:
                     sample(x)
                 edge = nearest(fine, lens)
                 for x in edge or ():
                     if x not in checked:
-                        again = repeat({**eye, AL: x / 100})
+                        again = repeat(at(x))
                         if again.outputs["by_id"] != points[x].outputs["by_id"]:
                             raise ValueError(f"Повторный ответ не совпал при AL {x/100}")
                         checked.add(x)
