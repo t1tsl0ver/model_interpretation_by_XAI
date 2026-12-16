@@ -1,4 +1,4 @@
-"""Замеры одного последовательного запуска. Профиль не хранит входы или результаты."""
+"""Замеры одного запуска. В профиль не записываются входы или результаты."""
 
 import os
 import sys
@@ -98,6 +98,9 @@ class Profiler:
         self.stages = []
         self.operations = {}
         self.hits = Counter()
+        self.prefetched = set()
+        self.parallel_calls = 0
+        self.workers = {}
         self.caches = []
         self.stop = Event()
         self.peak = 0
@@ -133,6 +136,7 @@ class Profiler:
             timing.add(start, cpu)
             after, _, private = self.read()
             self.stages.append((name, timing, before, max(after, self.peak), after, private))
+            self.prefetched.clear()
             self.current = "Вне этапов"
 
     def cache(self, name, results, routes):
@@ -141,6 +145,13 @@ class Profiler:
         traces = cache_bytes(routes, seen=seen) if routes else 0
         self.caches.append((name, len(results), answers, traces,
                             self.hits[name, "predict"], self.hits[name, "trace"]))
+
+    def cache_hit(self, key):
+        # Первое чтение только что рассчитанной точки не сэкономило вызов.
+        if key in self.prefetched:
+            self.prefetched.remove(key)
+        else:
+            self.hits[self.current, "predict"] += 1
 
     def lines(self):
         lines = ["", "## Профиль производительности", "",
@@ -156,6 +167,14 @@ class Profiler:
                  "Частная память включает выделенные процессу страницы вне ОЗУ. Все объёмы в МиБ.",
                  "", "| Этап | Время, с | CPU, с | CPU / время | ОЗУ до | Пик этапа | ОЗУ после | Частная после |",
                  "|---|---:|---:|---:|---:|---:|---:|---:|"]
+        if self.workers:
+            cpu = self.total.cpu + sum(item[0] for item in self.workers.values())
+            memory = self.final[1] + sum(item[1] for item in self.workers.values())
+            lines[2:2] = [f"Процессов с ответами — {1+len(self.workers)}. "
+                          f"CPU с дочерними процессами до их последних ответов — {cpu:.3f} с. "
+                          f"Сумма пиков ОЗУ — {_mib(memory)} МиБ, общие страницы могут повторяться.",
+                          "В таблицах ниже CPU и память относятся к основному процессу. "
+                          f"В пакетах рассчитано {self.parallel_calls} вызовов predict.", ""]
         for name, t, *memory in self.stages:
             ratio = f"{t.cpu/t.wall:.2f}" if t.wall >= 0.1 else "—"
             lines.append(f"| {name} | {t.wall:.3f} | {t.cpu:.3f} | {ratio} | "
@@ -171,7 +190,7 @@ class Profiler:
         totals = Counter()
         for (_, op), t in self.operations.items():
             totals[op] += t.count
-        lines.extend(["", f"Всего predict — {totals['predict'] + totals['Повтор ICE']}, "
+        lines.extend(["", f"Всего predict — {totals['predict'] + totals['Повтор ICE'] + self.parallel_calls}, "
                       f"из них проверок ICE — {totals['Повтор ICE']}. "
                       f"Трассировок — {totals['Трассировка']}.",
                       "", "### Кеш текущего расчёта", "",

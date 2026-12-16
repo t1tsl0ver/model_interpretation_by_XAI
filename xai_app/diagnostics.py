@@ -26,7 +26,8 @@ _REASONS = {
 _MODULES = {"report", "trace", "iol", "experiments", "single", "xai", "explain",
             "r468_operational", "validation", "_base", "_nanfunctions_impl",
             "_methods", "nanops", "function_base", "_function_base_impl", "inference_backend",
-            "model_disagreement", "late_specialist", "anomaly_distribution", "sklearn"}
+            "model_disagreement", "late_specialist", "anomaly_distribution", "sklearn",
+            "reference_routing"}
 _ERRORS = {
     "Недопустимая вероятность HIGH", "Неконечное значение на обязательном этапе расчёта",
     "Некорректная сила кандидата R668", "Не совпал источник или кандидат R668",

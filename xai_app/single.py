@@ -1,6 +1,7 @@
 """Расчёт одного глаза и объяснение выбранного результата без привязки к окну."""
 
 from dataclasses import dataclass, field
+from functools import partial
 
 from .contracts import CoreResult
 from .experiments import combinations, profile, shapley
@@ -36,8 +37,8 @@ class LensExplanation:
     errors: dict[str, str] = field(default_factory=dict)
 
 
-def _sensitivity(eye, lens_id, predict, repeat, log=None):
-    data = profile(eye, [lens_id], predict, repeat)
+def _sensitivity(eye, lens_id, predict, repeat, log=None, prefetch=None):
+    data = profile(eye, [lens_id], predict, repeat, prefetch=prefetch)
     if log:
         for exc in data.rejected.values():
             log.error(exc)
@@ -52,9 +53,9 @@ def _sensitivity(eye, lens_id, predict, repeat, log=None):
     )
 
 
-def _compare(reference, eye, lens_id, predict):
+def _compare(reference, eye, lens_id, predict, prefetch=None):
     validate_eye(reference)
-    results = combinations(reference, eye, predict)
+    results = combinations(reference, eye, predict, prefetch=prefetch)
     phi, delta, residual = shapley(results, lens_id)
     return Comparison(dict(zip(GROUPS, phi)), delta, residual)
 
@@ -82,17 +83,18 @@ class EyeCalculation:
         if key not in self._cache:
             self._cache[key] = timed(self._metrics, "predict", self._core.predict, eye)
         elif self._metrics:
-            self._metrics.hits[self._metrics.current, "predict"] += 1
+            self._metrics.cache_hit(key)
         return self._cache[key]
 
     def _repeat(self, eye):
         return timed(self._metrics, "Повтор ICE", self._core.predict, eye)
 
-    def explain(self, lens_id: str, *, comparison=None, ice=True) -> LensExplanation:
+    def explain(self, lens_id: str, *, comparison=None, ice=True, batch=None) -> LensExplanation:
         baseline, _, power = powers(self.result, lens_id)
         answer = LensExplanation(lens_id, baseline, power)
         log = self._log
         metrics = self._metrics
+        prepare = partial(batch.prefetch, self._cache) if batch else None
         if log:
             log.stage = "Трассировка"
         try:
@@ -115,7 +117,7 @@ class EyeCalculation:
                 log.stage = "Чувствительность ICE"
             try:
                 with stage(metrics, "Чувствительность ICE"):
-                    answer.ice = _sensitivity(self._eye, lens_id, self._predict, self._repeat, log)
+                    answer.ice = _sensitivity(self._eye, lens_id, self._predict, self._repeat, log, prepare)
                 if answer.ice.rejected:
                     answer.errors["ICE"] = f"Отклонено проб — {len(answer.ice.rejected)}"
             except Exception as exc:
@@ -134,7 +136,7 @@ class EyeCalculation:
                 log.stage = "Значения Шепли"
             try:
                 with stage(metrics, "Значения Шепли"):
-                    answer.comparison = _compare(comparison, self._eye, lens_id, self._predict)
+                    answer.comparison = _compare(comparison, self._eye, lens_id, self._predict, prepare)
             except Exception as exc:
                 if log:
                     log.error(exc)

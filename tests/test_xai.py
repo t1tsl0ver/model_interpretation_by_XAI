@@ -1,20 +1,24 @@
 """Проверки без десериализации ядра и без вызовов настоящего predict."""
 
 import json
+import os
 import tempfile
 import unittest
 import warnings
+from functools import partial
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from examples.benchmark import CONFIGS, isolated, report as benchmark_report
 from examples.explain import main
 from examples.xai import main as experiment, reserve_report
 from xai_app.diagnostics import Diagnostics, capture
 from xai_app.experiments import combinations, profile, shapley
 from xai_app.iol import AL, FIELDS, VERSION, IOLAdapter, Package, powers
+from xai_app.parallel import ParallelBatch, calculation_pool
 from xai_app.profiling import Profiler, cache_bytes
 from xai_app.report import EXPECTED_SOURCES, LENSES, Study
 from xai_app.single import EyeCalculation
@@ -37,6 +41,121 @@ def fake(eye):
             value = 18 if x > 26 else 21
         rows.append(dict(lens_id=lens, baseline_power_d=b, power_d=value))
     return dict(model_version=VERSION, recommendations=rows[::-1])
+
+
+def fake_diagnostic(model, eye, result, details=False):
+    name = "A" if eye["age_years"] == 75 else "B"
+    routes = {}
+    for lens, source in zip(LENSES, EXPECTED_SOURCES[name]):
+        b, _, f = powers(result, lens)
+        gate = eye[AL] == 31
+        stages = (b, -1 if gate else f) + (f,) * 6
+        routes[lens] = Route(b, b, False, 5, False, False, 0.9, "HIGH",
+                             (18.6, 18.5, 18), (11.5,) * 4, ((source, f),), stages, gate)
+    return routes, []
+
+
+class FakePackage:
+    eyes = {"A": A, "B": B}
+    expected = {"A": fake(A), "B": fake(B)}
+    grids = GRIDS
+
+    def connect(self):
+        return IOLAdapter(Mock(predict=fake), GRIDS)
+
+
+def warning_predict(eye):
+    warnings.warn("invalid value encountered in divide", RuntimeWarning)
+    return fake(eye)
+
+
+class WarningPackage(FakePackage):
+    def connect(self):
+        return IOLAdapter(Mock(predict=warning_predict), GRIDS)
+
+
+class ParallelTests(unittest.TestCase):
+    def test_bad_probe_does_not_cancel_ice(self):
+        def sometimes_bad(eye):
+            if eye[AL] == 22.73:
+                raise ValueError("invalid probe")
+            return fake(eye)
+
+        core = IOLAdapter(Mock(predict=sometimes_bad), GRIDS)
+        with patch("xai_app.single.trace", side_effect=fake_diagnostic), \
+                ParallelBatch(core, "processes", 2, FakePackage) as batch:
+            answer = EyeCalculation(core, A).explain("IOL0020", batch=batch)
+        self.assertIn("invalid probe", answer.ice.rejected[22.73])
+        self.assertEqual(answer.ice.boundaries[1], (23.25, 23.26))
+        self.assertEqual(answer.power_d, 20.5)
+
+    def test_default_cli_with_workers_and_logs(self):
+        def pool(core, workers, log, metrics):
+            self.assertEqual(workers, 4)
+            return ParallelBatch(core, "processes", workers, WarningPackage, log=log, metrics=metrics)
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "report.md"
+            baseline = FakePackage().connect()
+            with redirect_stdout(StringIO()):
+                self.assertTrue(Study(FakePackage(), baseline, path, fake_diagnostic).run())
+            with patch.object(Package, "read", return_value=WarningPackage()), \
+                    patch("examples.xai.reserve_report", return_value=path), \
+                    patch("examples.xai.Study", partial(Study, diagnostic=fake_diagnostic)), \
+                    patch("examples.xai.calculation_pool", side_effect=pool), \
+                    patch("xai_app.parallel.limit_cpus", return_value=[0, 2, 4, 6]), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(experiment(["--logs", "--profile"]), 0)
+            text = path.read_text(encoding="utf-8")
+            for expected in (f"Вызовов predict {baseline.calls}", f"Всего predict — {baseline.calls}",
+                             f"RuntimeWarning — {baseline.calls}",
+                             "Пакет predict", "Сумма пиков ОЗУ"):
+                self.assertIn(expected, text)
+
+    def test_single_matches_serial(self):
+        with patch("xai_app.single.trace", side_effect=fake_diagnostic):
+            core = FakePackage().connect()
+            case = EyeCalculation(core, A)
+            with calculation_pool(core, 1) as serial:
+                self.assertIsNone(serial)
+                expected = case.explain("IOL0020", comparison=B, batch=serial)
+            parallel = FakePackage().connect()
+            with Profiler() as metrics, ParallelBatch(parallel, "processes", 4, FakePackage,
+                                                       metrics=metrics) as batch:
+                other = EyeCalculation(parallel, A, metrics=metrics)
+                actual = other.explain("IOL0020", comparison=B, batch=batch)
+                self.assertEqual(other._cache, case._cache)
+                self.assertEqual(parallel.calls, core.calls)
+                self.assertEqual(metrics.hits["Чувствительность ICE", "predict"], 1)
+                self.assertFalse(metrics.prefetched)
+                self.assertFalse(actual.errors)
+                self.assertEqual(actual, expected)
+                calls = parallel.calls
+                other.explain("IOL0054", comparison=B, batch=batch)
+                self.assertEqual(parallel.calls, calls)
+
+    def test_limit(self):
+        for mode in ("threads", "processes"):
+            for n in (0, 1, 5):
+                with self.assertRaises(ValueError):
+                    ParallelBatch(None, mode, n)
+
+    def test_isolated_variants(self):
+        rows = []
+        for mode, n in CONFIGS:
+            if n > min(os.cpu_count() or 1, len(rows[0][1]["cpus"]) if rows else 4):
+                continue
+            result = isolated(mode, n, load=FakePackage, diagnostic=fake_diagnostic)
+            self.assertNotIn("error", result, (mode, n, result))
+            self.assertLessEqual(len(result["cpus"]), 4)
+            rows.append(((mode, n), result))
+            self.assertEqual(result["checks"], rows[0][1]["checks"])
+            self.assertEqual(result["cpus"], rows[0][1]["cpus"])
+        self.assertIn("Минимальное время", benchmark_report(rows, True))
+        bad = dict(rows[0][1], wall=0.001, checks={**rows[0][1]["checks"], "силы": "wrong"})
+        text = benchmark_report([rows[0], (("threads", 2), bad)], True)
+        self.assertIn("Расхождение — силы", text)
+        self.assertIn("**Последовательно", text)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -211,7 +330,7 @@ class SingleTests(unittest.TestCase):
             package.connect.return_value = self.core
             with patch("examples.explain.reserve_report", return_value=path), \
                     redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertEqual(main(["A", "IOL0020", "--profile", "--logs"]), 1)
+                self.assertEqual(main(["A", "IOL0020", "--profile", "--logs", "--workers", "1"]), 1)
             text = path.read_text(encoding="utf-8")
             for label in ("Диагностика", "Профиль производительности", "Формирование отчёта",
                           "Повтор ICE | 4", "Загрузка модели"):
@@ -278,7 +397,7 @@ class SingleTests(unittest.TestCase):
             package.eyes, package.grids = {"A": A, "B": B}, GRIDS
             package.connect.return_value = self.core
             with redirect_stdout(out), redirect_stderr(StringIO()):
-                self.assertEqual(main([str(path), "IOL0020", "--compare", "A"]), 1)
+                self.assertEqual(main([str(path), "IOL0020", "--compare", "A", "--workers", "1"]), 1)
                 self.assertEqual(main(["A", "bad"]), 2)
             package.connect.assert_called_once()
         for text in ("IOL0020", "итог 18.5", "unavailable", "ICE", "Значения Шепли"):
@@ -390,18 +509,7 @@ class Tests(unittest.TestCase):
             read_route({**row, optional: float("inf")}, False)
 
     def test_complete_report(self):
-        def diagnostic(model, eye, result, details=False):
-            name = "A" if eye["age_years"] == 75 else "B"
-            routes = {}
-            for lens, source in zip(LENSES, EXPECTED_SOURCES[name]):
-                b, _, f = powers(result, lens)
-                gate = eye[AL] == 31
-                stages = (b, -1 if gate else f) + (f,) * 6
-                routes[lens] = Route(b, b, False, 5, False, False, 0.9, "HIGH",
-                                     (18.6, 18.5, 18), (11.5,) * 4, ((source, f),),
-                                     stages, gate)
-            return routes, []
-
+        diagnostic = fake_diagnostic
         package = Package(b"", {"A": A, "B": B}, {"A": fake(A), "B": fake(B)}, GRIDS)
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "result.md"

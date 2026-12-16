@@ -5,7 +5,7 @@ from decimal import Decimal
 from itertools import pairwise, permutations
 from math import fsum
 
-from .iol import AL, GROUPS, powers
+from .iol import AL, FIELDS, GROUPS, powers
 
 
 @dataclass
@@ -15,7 +15,7 @@ class Profile:
     rejected: dict
 
 
-def profile(eye, lenses, predict, repeat):
+def profile(eye, lenses, predict, repeat, *, prefetch=None):
     """Поиск по сетке в сотых долях мм, без предположения о монотонности."""
     # Шаг задаётся в сотых мм, но само измерение может быть точнее.
     origin = Decimal(str(eye[AL])) * 100
@@ -23,6 +23,16 @@ def profile(eye, lenses, predict, repeat):
 
     def at(x):
         return {**eye, AL: float(x / 100)}
+
+    def prepare(grid):
+        if prefetch:
+            inputs = {x: at(x) for x in grid if x not in points and x not in rejected}
+            failed = prefetch(inputs.values())
+            if failed:
+                for x, probe in inputs.items():
+                    key = tuple(probe[k] for k in FIELDS)
+                    if key in failed:
+                        rejected[x] = failed[key]
 
     def sample(x):
         if x not in points and x not in rejected:
@@ -41,6 +51,7 @@ def profile(eye, lenses, predict, repeat):
 
     edges = {}
     checked = set()
+    prepare(origin + delta for delta in range(-50, 51, 5))
     for sign in (-1, 1):
         coarse = [origin + sign * i for i in range(0, 51, 5)]
         for x in coarse:
@@ -51,6 +62,7 @@ def profile(eye, lenses, predict, repeat):
             if bracket:
                 width = int(abs(bracket[1] - bracket[0]))
                 fine = [bracket[0] + sign * i for i in range(width + 1)]
+                prepare(fine)
                 for x in fine:
                     sample(x)
                 edge = nearest(fine, lens)
@@ -72,8 +84,12 @@ def hybrid(a, b, mask):
     return eye
 
 
-def combinations(a, b, predict):
+def combinations(a, b, predict, *, prefetch=None):
     results = {}
+    if prefetch:
+        failed = prefetch(hybrid(a, b, mask) for mask in range(1 << len(GROUPS)))
+        if failed:
+            raise next(iter(failed.values()))
     for mask in range(1 << len(GROUPS)):
         try:
             results[mask] = predict(hybrid(a, b, mask))

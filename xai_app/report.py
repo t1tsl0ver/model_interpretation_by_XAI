@@ -32,11 +32,13 @@ def describe(route):
 
 
 class Study:
-    def __init__(self, package, core, path, diagnostic=trace, *, log=None, metrics=None):
+    def __init__(self, package, core, path, diagnostic=trace, *, log=None, metrics=None, batch=None):
         self.package, self.core, self.path = package, core, path
         self.diagnostic = diagnostic
         self.log = log
         self.metrics = metrics
+        self.batch = batch
+        self.boundaries, self.contributions = {}, {}
         self.a, self.b = package.eyes["A"], package.eyes["B"]
         self.cache, self.traces = {}, {}
         self.errors = []
@@ -71,8 +73,11 @@ class Study:
                 print(f"  Рассчитано разных входов — {len(self.cache)}", flush=True)
             self.cache[key] = self.calculate(eye)
         elif self.metrics:
-            self.metrics.hits[self.metrics.current, "predict"] += 1
+            self.metrics.cache_hit(key)
         return self.cache[key]
+
+    def prefetch(self, eyes):
+        return self.batch.prefetch(self.cache, eyes)
 
     def calculate(self, eye, *, repeat=False):
         if self.log:
@@ -161,7 +166,9 @@ class Study:
 
     def ice(self):
         lenses = LENSES[:2]
-        data = profile(self.a, lenses, self.predict, lambda eye: self.calculate(eye, repeat=True))
+        data = profile(self.a, lenses, self.predict, lambda eye: self.calculate(eye, repeat=True),
+                       prefetch=self.prefetch if self.batch else None)
+        self.boundaries = data.boundaries
         self.lines.extend(["A, осевая длина 22,73–23,73 мм. Шаг 0,05 мм, внутри ближайших "
                            "обнаруженных интервалов 0,01 мм. Узкие переходы между пробами "
                            "могут остаться незамеченными. Остальные поля постоянны.", "",
@@ -207,10 +214,12 @@ class Study:
                           "их физиологическая правдоподобность не установлена. "
                           "Биты маски справа налево соответствуют группам в порядке таблицы. "
                           "Единица означает замену группы A значениями B.")
-        results = combinations(self.a, self.b, self.predict)
+        results = combinations(self.a, self.b, self.predict,
+                               prefetch=self.prefetch if self.batch else None)
         identical = combinations(self.a, self.a, self.predict)
         for lens in ("IOL0054", "IOL0020"):
             phi, diff, err = shapley(results, lens)
+            self.contributions[lens] = phi, diff
             zero = shapley(identical, lens)[0]
             self.lines.extend(["", f"### {lens}", "", "| Группа | b | c | f |", "|---" * 4 + "|"])
             for group, values in zip([*GROUPS, "Разница B − A"], [*phi, diff]):
