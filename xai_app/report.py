@@ -4,6 +4,8 @@ import json
 from math import isnan
 from time import perf_counter
 
+from .decision import DecisionAudit
+from .decision_report import contrasts, decision_lines
 from .experiments import combinations, hybrid, largest_step, profile, shapley
 from .iol import AL, FIELDS, GROUPS, SHA256, VERSION, powers, validate_eye
 from .profiling import stage, timed
@@ -41,6 +43,7 @@ class Study:
         self.boundaries, self.contributions = {}, {}
         self.a, self.b = package.eyes["A"], package.eyes["B"]
         self.cache, self.traces = {}, {}
+        self.audits = {}
         self.errors = []
         self.lines = ["# Объяснение расчёта силы ИОЛ", "",
                       f"{VERSION}, сборка 2026.12.08. SHA-256 `{SHA256}`.", "",
@@ -109,7 +112,9 @@ class Study:
                             if any(v is not None and isnan(v) for v in values):
                                 self.log.missing[f"{self.log.stage}, {self.log.call}, {group}"] += 1
                 for text in extra:
-                    if isinstance(text, tuple):
+                    if isinstance(text, DecisionAudit):
+                        self.audits[label] = text
+                    elif isinstance(text, tuple):
                         self.error(*text)
                     else:
                         self.lines.extend(["", text])
@@ -152,6 +157,18 @@ class Study:
                 self.lines.extend(["", f"**{lens}**. {describe(route)}", ""])
                 self.check("Источник R668", route.source, source)
             self.check("Голоса R616 для IOL0054", rows["IOL0054"].votes, 5)
+            if name in self.audits:
+                self.check("Направление IOL0054", rows["IOL0054"].side,
+                           "LOW" if name == "A" else "HIGH")
+                if name == "B":
+                    r = rows["IOL0020"]
+                    self.check("IOL0020, сохранение базы при HIGH",
+                               (r.votes, r.side, r.source, r.stages[0], r.stages[1], r.stages[-1]),
+                               (0, "HIGH", "baseline", 12, 12, 12))
+                self.lines.extend(decision_lines(self.audits[name], rows, LENSES))
+        if "A" in self.audits and "B" in self.audits:
+            self.lines.extend(contrasts(self.audits["A"], self.audits["B"]))
+        self.audits.clear()
 
     def compare(self, lens, before, after, label):
         r1 = self.routes(before, label + " до").get(lens)

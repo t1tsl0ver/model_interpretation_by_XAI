@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import isclose, isfinite, isinf
 
+from .decision import audit_decision
 from .iol import powers
 
 STAGES = ("R482", "R668", "R681", "R684", "R701", "R703", "R704", "R714")
@@ -101,6 +102,7 @@ def trace(model, eye, public, *, details=False):
         routes[lens] = route
     extra = []
     if details:
+        extra.extend(audit_decision(backend, rows, support, routes))
         for explain, frame in ((explain_base, rows), (explain_depth, support)):
             try:
                 extra.extend(explain(backend, frame, routes))

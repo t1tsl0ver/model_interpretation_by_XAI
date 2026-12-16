@@ -27,8 +27,12 @@ _MODULES = {"report", "trace", "iol", "experiments", "single", "xai", "explain",
             "r468_operational", "validation", "_base", "_nanfunctions_impl",
             "_methods", "nanops", "function_base", "_function_base_impl", "inference_backend",
             "model_disagreement", "late_specialist", "anomaly_distribution", "sklearn",
-            "reference_routing"}
+            "reference_routing", "decision", "decision_report"}
 _ERRORS = {
+    "Не восстановлен линейный прогноз R616", "Не восстановлена разность прогнозов R616",
+    "Tree SHAP не восстановил raw_score", "Не совпали голоса или итоговый флаг R616",
+    "Вероятность HIGH расходится с R667", "Разные стороны R667 и R665",
+    "Выбранная сторона R667 расходится с трассой", "Некорректная матрица признаков",
     "Недопустимая вероятность HIGH", "Неконечное значение на обязательном этапе расчёта",
     "Некорректная сила кандидата R668", "Не совпал источник или кандидат R668",
     "Расхождение флага R616 или стороны R665", "Состав ИОЛ трассы отличается от predict",
