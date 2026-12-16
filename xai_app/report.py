@@ -1,6 +1,7 @@
 """Воспроизводимый опыт на двух искусственных входах из поставки."""
 
 import json
+from math import isnan
 from time import perf_counter
 
 from .experiments import combinations, hybrid, largest_step, profile, shapley
@@ -12,8 +13,8 @@ EXPECTED_SOURCES = {"A": ("baseline", "low_side_disagreement", "public_family_su
                     "B": ("baseline", "high_side_disagreement", "public_family_support")}
 
 
-def numbers(seq):
-    return " → ".join(f"{v:g}" for v in seq)
+def numbers(seq, separator=" → "):
+    return separator.join("нет кандидата" if isnan(v) else f"{v:g}" for v in seq)
 
 
 def describe(route):
@@ -24,15 +25,16 @@ def describe(route):
         f"R616 получил {route.votes}/5 голосов, блокировка R507 {int(route.blocked)}, "
         f"поддержка R609 {int(route.support)}. HIGH {route.high:.6f} → {route.side}. "
         f"Кандидат R665 {numbers(route.depth)}. "
-        f"Оптические варианты {', '.join(f'{x:g}' for x in route.optics)}. "
+        f"Оптические варианты {numbers(route.optics, ', ')}. "
         f"Порядок выбора R668 — {chain}. Изменения силы после базы — {changed}."
     )
 
 
 class Study:
-    def __init__(self, package, core, path, diagnostic=trace):
+    def __init__(self, package, core, path, diagnostic=trace, *, log=None):
         self.package, self.core, self.path = package, core, path
         self.diagnostic = diagnostic
+        self.log = log
         self.a, self.b = package.eyes["A"], package.eyes["B"]
         self.cache, self.traces = {}, {}
         self.errors = []
@@ -44,15 +46,18 @@ class Study:
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text("\n".join(self.lines) + "\n", encoding="utf-8")
+        lines = self.lines + (self.log.lines() if self.log else [])
+        self.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def error(self, message):
-        self.errors.append(message)
+    def error(self, message, exc=None):
+        self.errors.append(message if exc is None else f"{message} {type(exc).__name__} {exc}")
+        if self.log:
+            self.log.error(exc)
         self.lines.extend(["", f"**Ошибка** — {message}", ""])
 
     def check(self, name, actual, expected):
         if actual != expected:
-            self.error(f"{name}. Ожидалось {expected}, получено {actual}.")
+            self.error(f"{name}. Несовпадение с эталоном.")
         else:
             self.lines.append(f"- {name}. Совпало с эталоном — {actual}.")
 
@@ -62,25 +67,45 @@ class Study:
         if key not in self.cache:
             if len(self.cache) % 5 == 0:
                 print(f"  Рассчитано разных входов — {len(self.cache)}", flush=True)
-            self.cache[key] = self.core.predict_batch([eye])[0]
+            self.cache[key] = self.calculate(eye)
         return self.cache[key]
+
+    def calculate(self, eye):
+        if self.log:
+            self.log.call = f"predict {self.core.calls + 1}"
+        try:
+            return self.core.predict(eye)
+        finally:
+            if self.log:
+                self.log.call = ""
 
     def routes(self, eye, label, details=False):
         result = self.predict(eye)
         key = tuple(eye[k] for k in FIELDS)
         if key not in self.traces:
             self.traces[key] = {}
+            if self.log:
+                self.log.call = f"трасса {len(self.traces)}"
             try:
                 rows, extra = self.diagnostic(self.core.model, eye, result, details=details)
             except Exception as exc:
-                self.error(f"{label}. Трассировка недостоверна. {type(exc).__name__} {exc}")
+                self.error(f"{label}. Трассировка недостоверна.", exc)
             else:
                 self.traces[key] = rows
+                if self.log:
+                    for route in rows.values():
+                        for group, values in (("R665", route.depth), ("Оптика", route.optics),
+                                              ("R667", (route.ridge,))):
+                            if any(v is not None and isnan(v) for v in values):
+                                self.log.missing[f"{self.log.stage}, {self.log.call}, {group}"] += 1
                 for text in extra:
-                    if text.startswith("Ошибка"):
-                        self.error(text)
+                    if isinstance(text, tuple):
+                        self.error(*text)
                     else:
                         self.lines.extend(["", text])
+            finally:
+                if self.log:
+                    self.log.call = ""
         return self.traces[key]
 
     def reference(self):
@@ -129,13 +154,13 @@ class Study:
 
     def ice(self):
         lenses = LENSES[:2]
-        data = profile(self.a, lenses, self.predict, self.core.predict)
+        data = profile(self.a, lenses, self.predict, self.calculate)
         self.lines.extend(["A, осевая длина 22,73–23,73 мм. Шаг 0,05 мм, внутри ближайших "
                            "обнаруженных интервалов 0,01 мм. Узкие переходы между пробами "
                            "могут остаться незамеченными. Остальные поля постоянны.", "",
                            f"Отклонено проб — {len(data.rejected)}."])
-        for x, reason in data.rejected.items():
-            self.error(f"AL {x/100:g} мм. {reason}")
+        for x, exc in data.rejected.items():
+            self.error(f"AL {x/100:g} мм. Проба отклонена.", exc)
         for lens in lenses:
             self.lines.extend(["", f"### {lens}", "", "| AL, мм | b | c | f | Δf от A |", "|---" * 5 + "|"])
             initial = powers(self.predict(self.a), lens)[2]
@@ -201,11 +226,13 @@ class Study:
                     "groups": "Групповые значения Шепли"}[step.__name__]
             self.lines.extend(["", f"## {name}", ""])
             print(name, flush=True)
+            if self.log:
+                self.log.stage = name
             calls, count, t = self.core.calls, len(self.traces), perf_counter()
             try:
                 step()
             except Exception as exc:
-                self.error(f"{name}. {type(exc).__name__} {exc}")
+                self.error(f"{name}. Этап не завершён.", exc)
                 if step == self.reference:
                     break
             finally:

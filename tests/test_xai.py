@@ -3,12 +3,16 @@
 import json
 import tempfile
 import unittest
+import warnings
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from examples.explain import main
+from examples.xai import main as experiment, reserve_report
+from xai_app.diagnostics import Diagnostics, capture
 from xai_app.experiments import combinations, profile, shapley
 from xai_app.iol import AL, FIELDS, VERSION, IOLAdapter, Package, powers
 from xai_app.report import EXPECTED_SOURCES, LENSES, Study
@@ -32,6 +36,86 @@ def fake(eye):
             value = 18 if x > 26 else 21
         rows.append(dict(lens_id=lens, baseline_power_d=b, power_d=value))
     return dict(model_version=VERSION, recommendations=rows[::-1])
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_grouping_and_privacy(self):
+        log = Diagnostics()
+        original = warnings.showwarning
+        with capture(log):
+            for stage in ("ICE", "Трассировка"):
+                log.stage = stage
+                log.call = "predict 3"
+                for _ in range(2):
+                    warnings.warn("invalid value encountered in divide", RuntimeWarning)
+            warnings.warn_explicit("patient42 AL=23.227 model_data", UserWarning,
+                                   "C:/users/patient42/secret.py", 42)
+        self.assertIs(warnings.showwarning, original)
+        text = "\n".join(log.lines())
+        self.assertEqual(log.counts.total(), 5)
+        self.assertEqual(len(log.counts), 3)
+        self.assertIn("- RuntimeWarning — 4", text)
+        self.assertEqual(text.count("Недопустимая операция (divide) | 2 | predict 3"), 2)
+        self.assertIn("Новое предупреждение", text)
+        for token in ("patient42", "23.227", "model_data", "users", "secret"):
+            self.assertNotIn(token, text)
+
+    def test_default_preserves_new_warnings(self):
+        with warnings.catch_warnings(record=True) as caught, capture(None):
+            warnings.warn("Skipping features without any observed values: []")
+            warnings.warn("unexpected")
+            warnings.warn("invalid value encountered in divide", RuntimeWarning)
+        self.assertEqual([w.category for w in caught], [UserWarning, RuntimeWarning])
+
+    def test_names_and_collisions(self):
+        with tempfile.TemporaryDirectory() as d, patch("examples.xai.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 14, 15, 26)
+            first = reserve_report(False, Path(d))
+            first.write_text("original", encoding="utf-8")
+            self.assertEqual(first.name, "xai_1526_14_12_2026.md")
+            self.assertEqual(reserve_report(False, Path(d)).stem, first.stem + "_2")
+            self.assertEqual(reserve_report(True, Path(d)).stem, first.stem + "_logs")
+            self.assertEqual(reserve_report(True, Path(d)).stem, first.stem + "_logs_2")
+            self.assertEqual(first.read_text(encoding="utf-8"), "original")
+
+    def test_loading_failure(self):
+        def fail():
+            warnings.warn("patient42")
+            raise RuntimeError("private data")
+
+        with tempfile.TemporaryDirectory() as d, patch.object(Package, "read", side_effect=fail):
+            for args in ([], ["--logs"]):
+                path = Path(d) / "report.md"
+                err = StringIO()
+                with patch("examples.xai.reserve_report", return_value=path), \
+                        redirect_stdout(StringIO()), redirect_stderr(err):
+                    self.assertEqual(experiment(args), 2)
+                self.assertIn("private data", err.getvalue())
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("private data", text)
+                self.assertNotIn("patient42", text)
+                self.assertEqual("## Диагностика" in text, bool(args))
+                if args:
+                    self.assertIn("Загрузка · RuntimeError", text)
+                    self.assertIn("Предупреждений — 1", text)
+
+    def test_interruption_saves_partial_report(self):
+        def interrupt(eye):
+            warnings.warn("divide by zero encountered in divide", RuntimeWarning)
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as d, patch.object(Package, "read") as read:
+            path = Path(d) / "report.md"
+            read.return_value.eyes = {"A": A, "B": B}
+            read.return_value.connect.return_value = IOLAdapter(Mock(predict=interrupt), GRIDS)
+            with patch("examples.xai.reserve_report", return_value=path), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(experiment(["--logs"]), 2)
+            text = path.read_text(encoding="utf-8")
+            for part in ("Отчёт неполный", "Проверка эталонов", "KeyboardInterrupt",
+                         "Деление на ноль", "predict 1"):
+                self.assertIn(part, text)
+            self.assertEqual(text.count("## Диагностика"), 1)
 
 
 class SingleTests(unittest.TestCase):
@@ -130,6 +214,18 @@ class SingleTests(unittest.TestCase):
         for text in ("IOL0020", "итог 18.5", "unavailable", "ICE", "Значения Шепли"):
             self.assertIn(text, out.getvalue())
 
+    def test_single_diagnostics_optional(self):
+        self.trace.side_effect = RuntimeError("trace failed")
+        with patch.object(Package, "read") as read:
+            package = read.return_value
+            package.eyes, package.grids = {"A": A}, GRIDS
+            package.connect.return_value = self.core
+            for args in ([], ["--logs"]):
+                err = StringIO()
+                with redirect_stdout(StringIO()), redirect_stderr(err):
+                    self.assertEqual(main(["A", "IOL0054", "--no-ice", *args]), 1)
+                self.assertEqual("Трассировка · RuntimeError" in err.getvalue(), bool(args))
+
 
 class Tests(unittest.TestCase):
     def setUp(self):
@@ -214,6 +310,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(route.choices), 3)
         with self.assertRaises(ValueError):
             read_route({**row, "combined_power_source": "baseline"}, False)
+        for field in ("R681_power_d", "r667_side_prob_high_operational",
+                      "r665_globalq_lgbm_continuous_d", "r665_globalq_lgbm_one_step_lower_d"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                read_route({**row, field: float("nan")}, False)
+        optional = "r667_ridge_candidate_d_operational"
+        self.assertEqual(read_route({**row, optional: float("nan")}, False).choices, route.choices)
+        with self.assertRaises(ValueError):
+            read_route({**row, optional: float("inf")}, False)
 
     def test_complete_report(self):
         def diagnostic(model, eye, result, details=False):
@@ -234,6 +338,13 @@ class Tests(unittest.TestCase):
             study = Study(package, self.core, path, diagnostic)
             self.assertTrue(study.run(), study.errors)
             report = path.read_text(encoding="utf-8")
+            self.assertNotIn("## Диагностика", report)
+            logged = Study(package, IOLAdapter(Mock(predict=fake), GRIDS), path, diagnostic,
+                           log=Diagnostics())
+            self.assertTrue(logged.run(), logged.errors)
+            self.assertEqual(study.cache, logged.cache)
+            self.assertEqual(study.traces, logged.traces)
+            self.assertEqual(path.read_text(encoding="utf-8").count("## Диагностика"), 1)
             for token in ("high_side_disagreement", "Замена R681", "Максимальный скачок",
                           "обе точки повторно проверены", "ошибок 0"):
                 self.assertIn(token, report)
@@ -242,10 +353,13 @@ class Tests(unittest.TestCase):
         package = Package(b"", {"A": A, "B": B}, {"A": fake(A), "B": fake(B)}, GRIDS)
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "result.md"
-            study = Study(package, self.core, path, Mock(side_effect=RuntimeError("missing")))
+            study = Study(package, self.core, path, Mock(side_effect=RuntimeError("missing")),
+                          log=Diagnostics())
             self.assertFalse(study.run())
             text = path.read_text(encoding="utf-8")
             self.assertIn("Трассировка недостоверна", text)
             self.assertIn("23.26", text)
             self.assertIn("Разница B − A", text)
             self.assertTrue(all("missing" in e for e in study.errors))
+            self.assertNotIn("missing", text)
+            self.assertIn("Маршруты A и B · RuntimeError", text)

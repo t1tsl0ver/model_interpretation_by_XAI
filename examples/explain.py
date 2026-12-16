@@ -4,10 +4,9 @@ import argparse
 import json
 import os
 import sys
-import warnings
-from collections import Counter
 from pathlib import Path
 
+from xai_app.diagnostics import Diagnostics, capture
 from xai_app.iol import AL, Package, powers, validate_eye
 from xai_app.report import describe
 from xai_app.single import EyeCalculation
@@ -65,29 +64,38 @@ def main(argv=None):
     parser.add_argument("lens_id", help="идентификатор ИОЛ из каталога")
     parser.add_argument("--compare", help="точка отсчёта Шепли, A, B или путь к JSON")
     parser.add_argument("--no-ice", action="store_true", help="пропустить поиск переходов ICE")
+    parser.add_argument("--logs", action="store_true", help="вывести диагностику в терминал")
     args = parser.parse_args(argv)
     os.environ["OMP_NUM_THREADS"] = os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    log = Diagnostics() if args.logs else None
     try:
-        package = Package.read()
-        if args.lens_id not in package.grids:
-            raise ValueError(f"Неизвестная ИОЛ {args.lens_id}")
-        eye = read_eye(args.eye, package)
-        validate_eye(eye)
-        reference = read_eye(args.compare, package) if args.compare is not None else None
-        print("Загрузка ядра и расчёт…", file=sys.stderr, flush=True)
-        with warnings.catch_warnings(record=True) as caught:
-            case = EyeCalculation(package.connect(), eye)
+        with capture(log):
+            package = Package.read()
+            if log:
+                log.stage = "Проверка входа"
+            if args.lens_id not in package.grids:
+                raise ValueError(f"Неизвестная ИОЛ {args.lens_id}")
+            eye = read_eye(args.eye, package)
+            validate_eye(eye)
+            reference = read_eye(args.compare, package) if args.compare is not None else None
+            print("Загрузка ядра и расчёт…", file=sys.stderr, flush=True)
+            if log:
+                log.stage = "Загрузка ядра"
+            case = EyeCalculation(package.connect(), eye, log=log)
             if not args.no_ice or reference is not None:
                 power = powers(case.result, args.lens_id)[2]
                 print(f"{args.lens_id} — {power:g} дптр. Проверяю объяснение, "
                       "это может занять несколько минут…", file=sys.stderr, flush=True)
             answer = case.explain(args.lens_id, comparison=reference, ice=not args.no_ice)
+        print(render(answer, eye))
     except Exception as exc:
+        if log:
+            log.error(exc)
         print(f"Расчёт не выполнен. {type(exc).__name__} {exc}", file=sys.stderr)
         return 2
-    print(render(answer, eye))
-    for name, count in Counter(w.category.__name__ for w in caught).items():
-        print(f"{name} — {count}", file=sys.stderr)
+    finally:
+        if log:
+            print("\n".join(log.lines()), file=sys.stderr)
     return 1 if answer.errors else 0
 
 

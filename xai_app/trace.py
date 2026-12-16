@@ -1,7 +1,7 @@
 """Внутренние шаги только для проверенной сборки. Публичный расчёт независим."""
 
 from dataclasses import dataclass
-from math import isclose
+from math import isclose, isfinite, isinf
 
 from .iol import powers
 
@@ -25,6 +25,7 @@ class Route:
     choices: tuple
     stages: tuple
     gate681: bool
+    ridge: float | None = None
 
     @property
     def source(self):
@@ -44,6 +45,10 @@ def read_route(row, gate):
                   for key in ("continuous", "nearest", "one_step_lower"))
     votes, blocked = int(row["policy_votes"]), bool(row["r507_final_flag"])
     high = float(row["r667_side_prob_high_operational"])
+    if not 0 <= high <= 1:
+        raise ValueError("Недопустимая вероятность HIGH")
+    if not all(isfinite(x) for x in (*stages, row["r433_continuous_d"], row["r433_power_d"])):
+        raise ValueError("Неконечное значение на обязательном этапе расчёта")
     side = "HIGH" if high >= 0.5 else "LOW"
     disagree = votes >= 3 and not blocked
     if disagree != bool(row["r616"]) or side != row["r665_side_operational"]:
@@ -54,11 +59,16 @@ def read_route(row, gate):
     candidates = (stages[0], optics[0], optics[0], depth[-1], optics[0],
                   float(row["r667_ridge_candidate_d_operational"]))
     choices = tuple((name, value) for name, value, used in zip(SOURCES, candidates, active) if used)
+    # Неактивная ветвь может не предоставить кандидата. Бесконечность недопустима.
+    if (any(map(isinf, (*depth, *optics, candidates[-1])))
+            or any(not isfinite(x) for _, x in choices)
+            or (active[3] and not all(map(isfinite, depth)))):
+        raise ValueError("Некорректная сила кандидата R668")
     if choices[-1] != (row["combined_power_source"], stages[1]):
         raise ValueError("Не совпал источник или кандидат R668")
     return Route(float(row["r433_continuous_d"]), float(row["r433_power_d"]),
                  bool(row["base31"]), votes, blocked, support, high, side, depth,
-                 optics, choices, stages, bool(gate))
+                 optics, choices, stages, bool(gate), candidates[-1])
 
 
 def trace(model, eye, public, *, details=False):
@@ -95,7 +105,7 @@ def trace(model, eye, public, *, details=False):
             try:
                 extra.extend(explain(backend, frame, routes))
             except Exception as exc:
-                extra.append(f"Ошибка {explain.__name__} — {type(exc).__name__} {exc}")
+                extra.append((f"Ошибка {explain.__name__}.", exc))
     return routes, extra
 
 

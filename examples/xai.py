@@ -1,34 +1,64 @@
 """Запуск из корня проекта через python -m examples.xai."""
 
+import argparse
 import os
 import sys
-import warnings
-from collections import Counter
+from datetime import datetime
+from itertools import count
 from pathlib import Path
 
+from xai_app.diagnostics import Diagnostics, capture
 from xai_app.iol import Package
 from xai_app.report import Study
 
 
-def main():
+def reserve_report(logs, directory=Path("reports")):
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = datetime.now().strftime("xai_%H%M_%d_%m_%Y") + ("_logs" if logs else "")
+    for n in count(1):
+        path = directory / (stem + (f"_{n}" if n > 1 else "") + ".md")
+        try:
+            path.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        return path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--logs", action="store_true", help="добавить диагностику в отчёт")
+    args = parser.parse_args(argv)
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    path = Path("reports/xai.md")
+    log = Diagnostics() if args.logs else None
+    try:
+        path = reserve_report(args.logs)
+    except OSError as exc:
+        print(f"Не удалось создать отчёт. {exc}", file=sys.stderr)
+        return 2
     print("Проверка SHA-256 и загрузка ядра…", flush=True)
-    counts = Counter()
-
-    def count_warning(message, category, *args, **kwargs):
-        counts[category.__name__] += 1
-
-    with warnings.catch_warnings():
-        warnings.showwarning = count_warning
-        package = Package.read()
-        study = Study(package, package.connect(), path)
-        ok = study.run()
-    if counts:
-        study.lines.extend(["", "Предупреждения библиотек за время запуска по типам"])
-        study.lines.extend(f"- {name} — {n}" for name, n in counts.items())
-        study.save()
+    study = None
+    try:
+        with capture(log):
+            package = Package.read()
+            study = Study(package, package.connect(), path, log=log)
+            ok = study.run()
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f"Расчёт прерван. {type(exc).__name__} {exc}", file=sys.stderr)
+        if log:
+            log.error(exc)
+        try:
+            if study:
+                study.lines.extend(["", "**Расчёт прерван. Отчёт неполный.**"])
+                study.save()
+            else:
+                lines = ["# Не удалось загрузить ядро", *(log.lines() if log else [])]
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as error:
+            print(f"Не удалось сохранить отчёт. {error}", file=sys.stderr)
+            return 2
+        print(f"Неполный отчёт — {path.resolve()}")
+        return 2
     print(f"Отчёт — {path.resolve()}")
     for error in study.errors:
         print(error, file=sys.stderr)

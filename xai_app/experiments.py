@@ -29,7 +29,7 @@ def profile(eye, lenses, predict, repeat):
             try:
                 points[x] = predict(at(x))
             except Exception as exc:
-                rejected[x] = f"{type(exc).__name__} {exc}"
+                rejected[x] = exc.with_traceback(None)
 
     def nearest(grid, lens):
         for a, b in pairwise(grid):
