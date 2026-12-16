@@ -15,6 +15,7 @@ from examples.xai import main as experiment, reserve_report
 from xai_app.diagnostics import Diagnostics, capture
 from xai_app.experiments import combinations, profile, shapley
 from xai_app.iol import AL, FIELDS, VERSION, IOLAdapter, Package, powers
+from xai_app.profiling import Profiler, cache_bytes
 from xai_app.report import EXPECTED_SOURCES, LENSES, Study
 from xai_app.single import EyeCalculation
 from xai_app.trace import Route, STAGES, read_route
@@ -118,6 +119,46 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(text.count("## Диагностика"), 1)
 
 
+class ProfilingTests(unittest.TestCase):
+    def test_shared_objects_and_cycles(self):
+        data = {"answer": [1, 2, 3]}
+        data["self"] = data
+        self.assertGreater(cache_bytes(data), 0)
+        self.assertEqual(cache_bytes(data, data), cache_bytes(data))
+
+    def test_full_cli_and_failure_cleanup(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(Package, "read") as read:
+            path = Path(d) / "report.md"
+            read.side_effect = ValueError("private")
+            metrics = Profiler()
+            with patch("examples.xai.reserve_report", return_value=path), \
+                    patch("examples.xai.Profiler", return_value=metrics), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(experiment(["--profile", "--logs"]), 2)
+            self.assertFalse(metrics.sampler.is_alive())
+            text = path.read_text(encoding="utf-8")
+            for label in ("Диагностика", "Профиль производительности", "Чтение и проверка пакета"):
+                self.assertIn(label, text)
+            self.assertNotIn("private", text)
+
+    def test_profiled_cli(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(Package, "read") as read:
+            path = Path(d) / "report.md"
+            package = read.return_value
+            package.eyes = {"A": A, "B": B}
+            package.expected = {"A": fake(A), "B": fake(B)}
+            package.connect.return_value = IOLAdapter(Mock(predict=fake), GRIDS)
+            # Искусственно остановить эксперимент на сверке первого ответа.
+            package.expected["A"]["model_version"] = "unexpected"
+            with patch("examples.xai.reserve_report", return_value=path), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(experiment(["--profile"]), 1)
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text.count("## Профиль производительности"), 1)
+            self.assertIn("Проверка эталонов | predict | 1 |", text)
+            self.assertNotIn("## Диагностика", text)
+
+
 class SingleTests(unittest.TestCase):
     def setUp(self):
         def predict(eye):
@@ -148,6 +189,35 @@ class SingleTests(unittest.TestCase):
             self.assertIsNone(answer.comparison)
             self.assertIn("без примера сравнения", " ".join(answer.limitations))
             self.assertFalse(answer.errors)
+
+    def test_profile_reuse_and_repeats(self):
+        with Profiler() as metrics:
+            case = EyeCalculation(self.core, A, metrics=metrics)
+            case.explain("IOL0020")
+            calls = self.core.calls
+            case.explain("IOL0054")
+        self.assertEqual(calls, self.core.calls)
+        self.assertEqual(metrics.hits["Трассировка", "trace"], 1)
+        self.assertEqual(metrics.operations["Чувствительность ICE", "Повтор ICE"].count, 4)
+        self.assertEqual(metrics.operations["Чувствительность ICE", "predict"].count, calls - 5)
+        self.assertFalse(metrics.sampler.is_alive())
+
+    def test_profile_only_contains_statistics(self):
+        self.trace.side_effect = ValueError("secret")
+        with tempfile.TemporaryDirectory() as d, patch.object(Package, "read") as read:
+            path = Path(d) / "stats.md"
+            package = read.return_value
+            package.eyes, package.grids = {"A": A}, GRIDS
+            package.connect.return_value = self.core
+            with patch("examples.explain.reserve_report", return_value=path), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(main(["A", "IOL0020", "--profile", "--logs"]), 1)
+            text = path.read_text(encoding="utf-8")
+            for label in ("Диагностика", "Профиль производительности", "Формирование отчёта",
+                          "Повтор ICE | 4", "Загрузка модели"):
+                self.assertIn(label, text)
+            for token in ("secret", "IOL0020", "axial_length_mm"):
+                self.assertNotIn(token, text)
 
     def test_exact_origin_and_reordered_results(self):
         eye = {**A, AL: 23.255}
@@ -339,9 +409,14 @@ class Tests(unittest.TestCase):
             self.assertTrue(study.run(), study.errors)
             report = path.read_text(encoding="utf-8")
             self.assertNotIn("## Диагностика", report)
-            logged = Study(package, IOLAdapter(Mock(predict=fake), GRIDS), path, diagnostic,
-                           log=Diagnostics())
-            self.assertTrue(logged.run(), logged.errors)
+            with Profiler() as metrics:
+                logged = Study(package, IOLAdapter(Mock(predict=fake), GRIDS), path, diagnostic,
+                               log=Diagnostics(), metrics=metrics)
+                self.assertTrue(logged.run(), logged.errors)
+            self.assertEqual(self.core.calls, logged.core.calls)
+            self.assertEqual(sum(t.count for (_, label), t in metrics.operations.items()
+                                 if label in ("predict", "Повтор ICE")), self.core.calls)
+            self.assertEqual(metrics.caches[-1][1], len(study.cache))
             self.assertEqual(study.cache, logged.cache)
             self.assertEqual(study.traces, logged.traces)
             self.assertEqual(path.read_text(encoding="utf-8").count("## Диагностика"), 1)

@@ -4,10 +4,13 @@ import argparse
 import json
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
+from examples.xai import reserve_report
 from xai_app.diagnostics import Diagnostics, capture
 from xai_app.iol import AL, Package, powers, validate_eye
+from xai_app.profiling import Profiler, stage
 from xai_app.report import describe
 from xai_app.single import EyeCalculation
 from xai_app.trace import STAGES
@@ -65,12 +68,15 @@ def main(argv=None):
     parser.add_argument("--compare", help="точка отсчёта Шепли, A, B или путь к JSON")
     parser.add_argument("--no-ice", action="store_true", help="пропустить поиск переходов ICE")
     parser.add_argument("--logs", action="store_true", help="вывести диагностику в терминал")
+    parser.add_argument("--profile", action="store_true", help="сохранить профиль в reports/")
     args = parser.parse_args(argv)
     os.environ["OMP_NUM_THREADS"] = os.environ["OPENBLAS_NUM_THREADS"] = "1"
     log = Diagnostics() if args.logs else None
+    metrics = Profiler() if args.profile else None
     try:
-        with capture(log):
-            package = Package.read()
+        with capture(log), metrics or nullcontext():
+            with stage(metrics, "Чтение и проверка пакета"):
+                package = Package.read()
             if log:
                 log.stage = "Проверка входа"
             if args.lens_id not in package.grids:
@@ -81,13 +87,27 @@ def main(argv=None):
             print("Загрузка ядра и расчёт…", file=sys.stderr, flush=True)
             if log:
                 log.stage = "Загрузка ядра"
-            case = EyeCalculation(package.connect(), eye, log=log)
+            with stage(metrics, "Загрузка модели"):
+                core = package.connect()
+            case = EyeCalculation(core, eye, log=log, metrics=metrics)
             if not args.no_ice or reference is not None:
                 power = powers(case.result, args.lens_id)[2]
                 print(f"{args.lens_id} — {power:g} дптр. Проверяю объяснение, "
                       "это может занять несколько минут…", file=sys.stderr, flush=True)
             answer = case.explain(args.lens_id, comparison=reference, ice=not args.no_ice)
-        print(render(answer, eye))
+            with stage(metrics, "Формирование отчёта"):
+                result = render(answer, eye)
+        print(result)
+        if metrics:
+            path = reserve_report(args.logs, profile=True, single=True)
+            lines = ["# Объяснение одной ИОЛ",
+                     f"ICE — {'нет' if args.no_ice else 'да'}, "
+                     f"сравнение — {'да' if reference is not None else 'нет'}. "
+                     f"Ошибок объяснения — {len(answer.errors)}.", *metrics.lines()]
+            if log:
+                lines.extend(log.lines())
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            print(f"Профиль — {path.resolve()}", file=sys.stderr)
     except Exception as exc:
         if log:
             log.error(exc)

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from .contracts import CoreResult
 from .experiments import combinations, profile, shapley
 from .iol import FIELDS, GROUPS, IOLAdapter, powers, validate_eye
+from .profiling import stage, timed
 from .trace import Route, trace
 
 
@@ -61,49 +62,68 @@ def _compare(reference, eye, lens_id, predict):
 class EyeCalculation:
     """Снимок входа и ответ для всех ИОЛ. При смене глаза нужен новый расчёт."""
 
-    def __init__(self, core: IOLAdapter, eye, *, log=None):
+    def __init__(self, core: IOLAdapter, eye, *, log=None, metrics=None):
         self._core = core
         self._log = log
+        self._metrics = metrics
         if log:
             log.stage = "Расчёт ИОЛ"
         self._eye = dict(eye)
         self._cache = {}
-        self.result = self._predict(self._eye)
         self._routes = None
+        with stage(metrics, "Расчёт ИОЛ"):
+            self.result = self._predict(self._eye)
+        if metrics:
+            metrics.cache("Расчёт ИОЛ", self._cache, self._routes)
 
     def _predict(self, eye) -> CoreResult:
         validate_eye(eye)
         key = tuple(eye[k] for k in FIELDS)
         if key not in self._cache:
-            self._cache[key] = self._core.predict(eye)
+            self._cache[key] = timed(self._metrics, "predict", self._core.predict, eye)
+        elif self._metrics:
+            self._metrics.hits[self._metrics.current, "predict"] += 1
         return self._cache[key]
+
+    def _repeat(self, eye):
+        return timed(self._metrics, "Повтор ICE", self._core.predict, eye)
 
     def explain(self, lens_id: str, *, comparison=None, ice=True) -> LensExplanation:
         baseline, _, power = powers(self.result, lens_id)
         answer = LensExplanation(lens_id, baseline, power)
         log = self._log
+        metrics = self._metrics
         if log:
             log.stage = "Трассировка"
         try:
-            if self._routes is None:
-                self._routes, _ = trace(self._core.model, self._eye, self.result)
-            answer.route = self._routes[lens_id]
+            with stage(metrics, "Трассировка"):
+                if self._routes is None:
+                    self._routes, _ = timed(metrics, "Трассировка", trace,
+                                            self._core.model, self._eye, self.result)
+                elif metrics:
+                    metrics.hits[metrics.current, "trace"] += 1
+                answer.route = self._routes[lens_id]
         except Exception as exc:
             if log:
                 log.error(exc)
             answer.errors["Трассировка"] = f"{type(exc).__name__} {exc}"
+        if metrics:
+            metrics.cache("Трассировка", self._cache, self._routes)
 
         if ice:
             if log:
                 log.stage = "Чувствительность ICE"
             try:
-                answer.ice = _sensitivity(self._eye, lens_id, self._predict, self._core.predict, log)
+                with stage(metrics, "Чувствительность ICE"):
+                    answer.ice = _sensitivity(self._eye, lens_id, self._predict, self._repeat, log)
                 if answer.ice.rejected:
                     answer.errors["ICE"] = f"Отклонено проб — {len(answer.ice.rejected)}"
             except Exception as exc:
                 if log:
                     log.error(exc)
                 answer.errors["ICE"] = f"{type(exc).__name__} {exc}"
+            if metrics:
+                metrics.cache("Чувствительность ICE", self._cache, self._routes)
         else:
             answer.limitations.append("Проверка ICE отключена.")
 
@@ -113,9 +133,12 @@ class EyeCalculation:
             if log:
                 log.stage = "Значения Шепли"
             try:
-                answer.comparison = _compare(comparison, self._eye, lens_id, self._predict)
+                with stage(metrics, "Значения Шепли"):
+                    answer.comparison = _compare(comparison, self._eye, lens_id, self._predict)
             except Exception as exc:
                 if log:
                     log.error(exc)
                 answer.errors["Значения Шепли"] = f"{type(exc).__name__} {exc}"
+            if metrics:
+                metrics.cache("Значения Шепли", self._cache, self._routes)
         return answer

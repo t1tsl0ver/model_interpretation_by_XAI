@@ -6,6 +6,7 @@ from time import perf_counter
 
 from .experiments import combinations, hybrid, largest_step, profile, shapley
 from .iol import AL, FIELDS, GROUPS, SHA256, VERSION, powers, validate_eye
+from .profiling import stage, timed
 from .trace import SOURCES, STAGES, trace
 
 LENSES = ("IOL0020", "IOL0054", "IOL0058")
@@ -31,10 +32,11 @@ def describe(route):
 
 
 class Study:
-    def __init__(self, package, core, path, diagnostic=trace, *, log=None):
+    def __init__(self, package, core, path, diagnostic=trace, *, log=None, metrics=None):
         self.package, self.core, self.path = package, core, path
         self.diagnostic = diagnostic
         self.log = log
+        self.metrics = metrics
         self.a, self.b = package.eyes["A"], package.eyes["B"]
         self.cache, self.traces = {}, {}
         self.errors = []
@@ -68,13 +70,15 @@ class Study:
             if len(self.cache) % 5 == 0:
                 print(f"  Рассчитано разных входов — {len(self.cache)}", flush=True)
             self.cache[key] = self.calculate(eye)
+        elif self.metrics:
+            self.metrics.hits[self.metrics.current, "predict"] += 1
         return self.cache[key]
 
-    def calculate(self, eye):
+    def calculate(self, eye, *, repeat=False):
         if self.log:
             self.log.call = f"predict {self.core.calls + 1}"
         try:
-            return self.core.predict(eye)
+            return timed(self.metrics, "Повтор ICE" if repeat else "predict", self.core.predict, eye)
         finally:
             if self.log:
                 self.log.call = ""
@@ -87,7 +91,8 @@ class Study:
             if self.log:
                 self.log.call = f"трасса {len(self.traces)}"
             try:
-                rows, extra = self.diagnostic(self.core.model, eye, result, details=details)
+                rows, extra = timed(self.metrics, "Трассировка", self.diagnostic,
+                                    self.core.model, eye, result, details=details)
             except Exception as exc:
                 self.error(f"{label}. Трассировка недостоверна.", exc)
             else:
@@ -106,6 +111,8 @@ class Study:
             finally:
                 if self.log:
                     self.log.call = ""
+        elif self.metrics:
+            self.metrics.hits[self.metrics.current, "trace"] += 1
         return self.traces[key]
 
     def reference(self):
@@ -154,7 +161,7 @@ class Study:
 
     def ice(self):
         lenses = LENSES[:2]
-        data = profile(self.a, lenses, self.predict, self.calculate)
+        data = profile(self.a, lenses, self.predict, lambda eye: self.calculate(eye, repeat=True))
         self.lines.extend(["A, осевая длина 22,73–23,73 мм. Шаг 0,05 мм, внутри ближайших "
                            "обнаруженных интервалов 0,01 мм. Узкие переходы между пробами "
                            "могут остаться незамеченными. Остальные поля постоянны.", "",
@@ -230,7 +237,8 @@ class Study:
                 self.log.stage = name
             calls, count, t = self.core.calls, len(self.traces), perf_counter()
             try:
-                step()
+                with stage(self.metrics, name):
+                    step()
             except Exception as exc:
                 self.error(f"{name}. Этап не завершён.", exc)
                 if step == self.reference:
@@ -238,7 +246,9 @@ class Study:
             finally:
                 self.lines.extend(["", f"Время {perf_counter()-t:.1f} с. Новых вызовов predict "
                                    f"{self.core.calls-calls}, трассировок {len(self.traces)-count}."])
-                self.save()
+                if self.metrics:
+                    self.metrics.cache(name, self.cache, self.traces)
+                timed(self.metrics, "Сборка и запись Markdown", self.save)
 
         routes = [r for rows in self.traces.values() for r in rows.values()]
         if routes:
@@ -250,5 +260,5 @@ class Study:
         self.lines.extend(["", f"**Завершено за {perf_counter()-start:.1f} с после загрузки. "
                            f"Вызовов predict {self.core.calls}, трассировок {len(self.traces)}, "
                            f"ошибок {len(self.errors)}.**"])
-        self.save()
+        timed(self.metrics, "Сборка и запись Markdown", self.save)
         return not self.errors
