@@ -89,12 +89,15 @@ class EyeCalculation:
     def _repeat(self, eye):
         return timed(self._metrics, "Повтор ICE", self._core.predict, eye)
 
-    def explain(self, lens_id: str, *, comparison=None, ice=True, batch=None) -> LensExplanation:
+    def explain(self, lens_id: str, *, comparison=None, ice=True, batch=None,
+                progress=None) -> LensExplanation:
         baseline, _, power = powers(self.result, lens_id)
         answer = LensExplanation(lens_id, baseline, power)
         log = self._log
         metrics = self._metrics
         prepare = partial(batch.prefetch, self._cache) if batch else None
+        if progress:
+            progress("Проверка этапов решения")
         if log:
             log.stage = "Трассировка"
         try:
@@ -113,6 +116,8 @@ class EyeCalculation:
             metrics.cache("Трассировка", self._cache, self._routes)
 
         if ice:
+            if progress:
+                progress("Проверка чувствительности к осевой длине (ICE)")
             if log:
                 log.stage = "Чувствительность ICE"
             try:
@@ -132,6 +137,8 @@ class EyeCalculation:
         if comparison is None:
             answer.limitations.append("Значения Шепли не рассчитаны без примера сравнения.")
         else:
+            if progress:
+                progress("Расчёт вкладов Шепли")
             if log:
                 log.stage = "Значения Шепли"
             try:
